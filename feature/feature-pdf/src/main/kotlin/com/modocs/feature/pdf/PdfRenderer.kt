@@ -29,8 +29,11 @@ class PdfRendererWrapper private constructor(
     private val lock = Any()
     private var closed = false
 
-    // LruCache synchronizes lookups independently of native page rendering.
-    private val pageCache = LruCache<CacheKey, Bitmap>(8)
+    // Keep room for visible pages and PDFium's own image buffers.
+    private val cacheBytes = minOf(Runtime.getRuntime().maxMemory() / 6, 48L * 1024 * 1024).toInt()
+    private val pageCache = object : LruCache<CacheKey, Bitmap>(cacheBytes) {
+        override fun sizeOf(key: CacheKey, value: Bitmap) = value.allocationByteCount
+    }
 
     data class CacheKey(val pageIndex: Int, val width: Int)
 
@@ -53,37 +56,31 @@ class PdfRendererWrapper private constructor(
                 pageCache.get(cacheKey)?.let { return@withContext it }
 
                 try {
-                    // A page left open makes every later openPage() fail, so close it even if rendering throws.
-                    val bitmap = renderer.openPage(pageIndex).use { page ->
-                        val aspectRatio = page.height.toFloat() / page.width.toFloat()
-                        val renderHeight = (renderWidth * aspectRatio).toInt()
-
-                        val bitmap = Bitmap.createBitmap(
-                            renderWidth,
-                            renderHeight,
-                            Bitmap.Config.ARGB_8888,
-                        )
-                        // White background
-                        bitmap.eraseColor(android.graphics.Color.WHITE)
-
-                        page.render(
-                            bitmap,
-                            null,
-                            null,
-                            AndroidPdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
-                        )
-                        bitmap
+                    val bitmap = try {
+                        renderBitmap(pageIndex, renderWidth, cacheBytes / 3)
+                    } catch (_: OutOfMemoryError) {
+                        pageCache.evictAll()
+                        renderBitmap(pageIndex, renderWidth, cacheBytes / 12)
                     }
-
                     pageCache.put(cacheKey, bitmap)
-
                     bitmap
-                } catch (e: Exception) {
+                } catch (_: OutOfMemoryError) {
+                    null
+                } catch (_: Exception) {
                     null
                 }
             }
         }
     }
+
+    private fun renderBitmap(pageIndex: Int, renderWidth: Int, maxBytes: Int): Bitmap =
+        renderer.openPage(pageIndex).use { page ->
+            val (width, height) = pdfPageSize(page.width, page.height, renderWidth, maxBytes)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(android.graphics.Color.WHITE)
+            page.render(bitmap, null, null, AndroidPdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
+        }
 
     /**
      * Get page dimensions without rendering (for layout calculations).
@@ -138,6 +135,9 @@ class PdfRendererWrapper private constructor(
                 } catch (_: SecurityException) {
                     fd.closeQuietly()
                     PdfOpenResult.PasswordRequired
+                } catch (_: OutOfMemoryError) {
+                    fd.closeQuietly()
+                    PdfOpenResult.Failed("Not enough memory to open this PDF")
                 } catch (e: Exception) {
                     fd.closeQuietly()
                     PdfOpenResult.Failed(e.message ?: "Failed to open PDF")
@@ -162,6 +162,9 @@ class PdfRendererWrapper private constructor(
 
                 try {
                     PdfOpenResult.Success(PdfRendererWrapper(fd, AndroidPdfRenderer(fd)))
+                } catch (_: OutOfMemoryError) {
+                    fd.closeQuietly()
+                    PdfOpenResult.Failed("Not enough memory to open this PDF")
                 } catch (e: Exception) {
                     fd.closeQuietly()
                     PdfOpenResult.Failed(e.message ?: "Failed to open PDF")

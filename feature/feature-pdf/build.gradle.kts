@@ -53,4 +53,6 @@ dependencies {
 
     // PDF decryption (password-protected PDFs)
     implementation(libs.pdfbox.android)
+
+    testImplementation(libs.junit)
 }

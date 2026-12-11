@@ -10,8 +10,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -41,6 +43,7 @@ data class SearchState(
     val matches: List<SearchMatch> = emptyList(),
     val currentMatchIndex: Int = -1,
     val textExtracted: Boolean = false,
+    val textUnavailable: Boolean = false,
 ) {
     val totalMatches: Int get() = matches.size
     val hasMatches: Boolean get() = matches.isNotEmpty()
@@ -109,7 +112,7 @@ class PdfViewerViewModel @Inject constructor(
     private var pdfRenderer: PdfRendererWrapper? = null
     private var documentUri: Uri? = null
     private var renderSourceUri: Uri? = null
-    private var pageTexts: List<PdfTextExtractor.PageText> = emptyList()
+    private var textIndex: Deferred<List<PdfTextExtractor.PageText>>? = null
     private var searchJob: Job? = null
     private var decryptedTempFile: java.io.File? = null
 
@@ -137,7 +140,6 @@ class PdfViewerViewModel @Inject constructor(
                         pageCount = result.wrapper.pageCount,
                         fileName = name,
                     )
-                    extractTextAsync(uri)
                 }
                 is PdfOpenResult.PasswordRequired -> {
                     _state.value = _state.value.copy(
@@ -177,9 +179,6 @@ class PdfViewerViewModel @Inject constructor(
                                 passwordError = null,
                                 pageCount = openResult.wrapper.pageCount,
                             )
-                            // Extract from the decrypted file, not the still-encrypted source,
-                            // otherwise search finds nothing on password-protected PDFs.
-                            extractTextAsync(decryptedUri)
                         }
                         else -> {
                             _state.value = _state.value.copy(
@@ -207,13 +206,6 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    private fun extractTextAsync(uri: Uri) {
-        viewModelScope.launch {
-            pageTexts = PdfTextExtractor.extractText(context, uri)
-            _searchState.value = _searchState.value.copy(textExtracted = true)
-        }
-    }
-
     /**
      * Get highlight rects for a specific page (normalized 0..1 coordinates).
      */
@@ -236,7 +228,8 @@ class PdfViewerViewModel @Inject constructor(
     fun toggleSearch() {
         val current = _searchState.value
         if (current.isSearchActive) {
-            _searchState.value = SearchState(textExtracted = current.textExtracted)
+            searchJob?.cancel()
+            _searchState.value = SearchState()
         } else {
             _searchState.value = current.copy(isSearchActive = true)
         }
@@ -259,8 +252,19 @@ class PdfViewerViewModel @Inject constructor(
             return
         }
 
+        // Build the index only for a real query. Share it across edits to the query,
+        // so typing while extraction runs does not start more full-file reads.
+        val source = renderSourceUri ?: return
+        val extraction = textIndex ?: viewModelScope.async {
+            PdfTextExtractor.extractText(context, source)
+        }.also { textIndex = it }
         searchJob = viewModelScope.launch {
-            _searchState.value = _searchState.value.copy(isSearching = true)
+            val pageTexts = extraction.await()
+            if (pageTexts.isEmpty()) {
+                _searchState.value = _searchState.value.copy(textExtracted = true, textUnavailable = true)
+                return@launch
+            }
+            _searchState.value = _searchState.value.copy(textExtracted = true, isSearching = true)
 
             val matches = withContext(Dispatchers.Default) {
                 val results = mutableListOf<SearchMatch>()
@@ -394,7 +398,7 @@ class PdfViewerViewModel @Inject constructor(
         if (!current.isActive) {
             val search = _searchState.value
             if (search.isSearchActive) {
-                _searchState.value = SearchState(textExtracted = search.textExtracted)
+                toggleSearch()
             }
         }
     }
