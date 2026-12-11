@@ -1,6 +1,5 @@
 package com.modocs.feature.pdf
 
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -76,7 +75,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -232,7 +230,7 @@ fun PdfViewerScreen(
                 },
                 actions = {
                     if (!fillSignState.isActive) {
-                        IconButton(onClick = { viewModel.toggleSearch() }) {
+                        IconButton(onClick = { viewModel.toggleSearch() }, enabled = state.pageCount > 0) {
                             Icon(
                                 imageVector = if (searchState.isSearchActive) Icons.Default.Close else Icons.Default.Search,
                                 contentDescription = if (searchState.isSearchActive) "Close search" else "Search",
@@ -661,6 +659,7 @@ private fun SearchBar(
                 val statusText = when {
                     searchState.isSearching -> "Searching..."
                     !searchState.textExtracted -> "Extracting text..."
+                    searchState.textUnavailable -> "Text search unavailable for this PDF"
                     searchState.hasMatches -> {
                         val current = searchState.currentMatchIndex + 1
                         val total = searchState.totalMatches
@@ -760,9 +759,13 @@ private fun PdfPage(
     }
     val renderWidth = (displayWidth * 2).coerceAtMost(3000)
 
-    val cached = remember(renderer, pageIndex, renderWidth) { renderer.cachedPage(pageIndex, renderWidth) }
-    val bitmap by produceState(cached, renderer, pageIndex, renderWidth) {
-        value = renderer.renderPage(pageIndex, renderWidth)
+    var bitmap by remember(renderer, pageIndex, renderWidth) {
+        mutableStateOf(renderer.cachedPage(pageIndex, renderWidth))
+    }
+    var failed by remember(renderer, pageIndex, renderWidth) { mutableStateOf(false) }
+    LaunchedEffect(renderer, pageIndex, renderWidth) {
+        bitmap = renderer.renderPage(pageIndex, renderWidth)
+        failed = bitmap == null
     }
 
     val bmp = bitmap
@@ -987,7 +990,11 @@ private fun PdfPage(
                 .background(Color.White),
             contentAlignment = Alignment.Center,
         ) {
-            CircularProgressIndicator(modifier = Modifier.size(32.dp))
+            if (failed) {
+                Text("Could not display page ${pageIndex + 1}", color = Color.DarkGray)
+            } else {
+                CircularProgressIndicator(modifier = Modifier.size(32.dp))
+            }
         }
     }
 }

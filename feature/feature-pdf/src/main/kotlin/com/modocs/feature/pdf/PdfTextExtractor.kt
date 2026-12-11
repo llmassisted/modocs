@@ -3,6 +3,7 @@ package com.modocs.feature.pdf
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
@@ -24,6 +25,7 @@ import java.io.ByteArrayOutputStream
 object PdfTextExtractor {
 
     private const val TAG = "PdfTextExtractor"
+    private val streamPattern = Regex("""stream\r?\n([\s\S]*?)endstream""")
 
     /**
      * Largest PDF we will pull into memory for text extraction. See
@@ -71,6 +73,13 @@ object PdfTextExtractor {
                 }
 
                 extractTextFromBytes(bytes)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: OutOfMemoryError) {
+                // Search is optional. Leave the renderer usable on low-memory devices.
+                emptyList()
+            } catch (_: StackOverflowError) {
+                emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
@@ -98,7 +107,7 @@ object PdfTextExtractor {
         return out.toByteArray()
     }
 
-    private fun extractTextFromBytes(bytes: ByteArray): List<PageText> {
+    internal fun extractTextFromBytes(bytes: ByteArray): List<PageText> {
         val content = String(bytes, Charsets.ISO_8859_1)
         val pages = mutableListOf<PageText>()
 
@@ -108,15 +117,12 @@ object PdfTextExtractor {
         val pagePattern = Regex("""/Type\s*/Page\b""")
         val pageMatches = pagePattern.findAll(content).toList()
 
-        val streamPattern = Regex("""stream\r?\n([\s\S]*?)endstream""")
-        val allStreams = streamPattern.findAll(content).toList()
-
         val mediaBoxPattern = Regex("""/MediaBox\s*\[\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*]""")
 
         if (pageMatches.isEmpty()) {
             val allSegments = mutableListOf<TextSegment>()
             val allText = StringBuilder()
-            for (match in allStreams) {
+            for (match in streamPattern.findAll(content)) {
                 val streamContent = match.groupValues[1]
                 val (text, segments) = extractTextFromStream(streamContent, 612f, 792f, emptyMap())
                 if (text.isNotBlank()) {
@@ -132,7 +138,10 @@ object PdfTextExtractor {
 
         for (i in pageMatches.indices) {
             val pageStart = pageMatches[i].range.first
-            val pageEnd = if (i + 1 < pageMatches.size) pageMatches[i + 1].range.first else content.length
+            // Page dictionaries can all precede the images. Copying through the next
+            // page (or EOF) then duplicates almost the entire file for the last page.
+            val nextPage = pageMatches.getOrNull(i + 1)?.range?.first ?: content.length
+            val pageEnd = content.indexOf("endobj", pageStart).takeIf { it in pageStart until nextPage } ?: nextPage
             val pageSection = content.substring(pageStart, pageEnd)
 
             val mediaBoxMatch = mediaBoxPattern.find(pageSection)
@@ -146,7 +155,7 @@ object PdfTextExtractor {
             val pageSegments = mutableListOf<TextSegment>()
 
             // Find content streams — both inline and via indirect references
-            val contentStreams = findContentStreams(pageSection, content, objectTable, allStreams, pageStart, pageEnd)
+            val contentStreams = findContentStreams(pageSection, content, objectTable)
 
             for (streamContent in contentStreams) {
                 val (text, segments) = extractTextFromStream(streamContent, pageWidth, pageHeight, toUnicodeMaps)
@@ -206,9 +215,6 @@ object PdfTextExtractor {
         pageSection: String,
         fullContent: String,
         objectTable: Map<Int, IntRange>,
-        allStreams: List<MatchResult>,
-        pageStart: Int,
-        pageEnd: Int,
     ): List<String> {
         val streams = mutableListOf<String>()
 
@@ -241,12 +247,9 @@ object PdfTextExtractor {
 
         // Also check inline streams (fallback)
         if (streams.isEmpty()) {
-            for (match in allStreams) {
-                if (match.range.first in pageStart until pageEnd) {
-                    val streamContent = match.groupValues[1]
-                    val decoded = tryDecompress(streamContent) ?: streamContent
-                    streams.add(decoded)
-                }
+            for (match in streamPattern.findAll(pageSection)) {
+                val streamContent = match.groupValues[1]
+                streams.add(tryDecompress(streamContent) ?: streamContent)
             }
         }
 
@@ -257,7 +260,7 @@ object PdfTextExtractor {
      * Extract and decode a stream from an object body.
      */
     private fun extractStreamFromObject(objContent: String): String? {
-        val streamMatch = Regex("""stream\r?\n([\s\S]*?)endstream""").find(objContent) ?: return null
+        val streamMatch = streamPattern.find(objContent) ?: return null
         val raw = streamMatch.groupValues[1]
         return tryDecompress(raw) ?: raw
     }
@@ -277,9 +280,16 @@ object PdfTextExtractor {
     ): Map<String, Map<Int, String>> {
         val maps = mutableMapOf<String, Map<Int, String>>()
 
-        // Find font references in page resources
-        // Pattern: /F1 <objNum> 0 R   or within /Font << /F1 <objNum> 0 R ... >>
-        val fontRefs = Regex("""/(F\d+)\s+(\d+)\s+\d+\s+R""").findAll(pageSection)
+        // Font dictionaries often live after the page objects. Follow only this
+        // page's references, since different pages can reuse the same font name.
+        fun resolveDictionary(section: String, key: String): String {
+            val number = Regex("""/$key\s+(\d+)\s+\d+\s+R""").find(section)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: return section
+            return getObjectContent(number, fullContent, objectTable) ?: section
+        }
+        val resources = resolveDictionary(pageSection, "Resources")
+        val fonts = resolveDictionary(resources, "Font")
+        val fontRefs = Regex("""/(F\d+)\s+(\d+)\s+\d+\s+R""").findAll(fonts)
 
         for (fontRef in fontRefs) {
             val fontName = fontRef.groupValues[1]
